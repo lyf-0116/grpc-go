@@ -1056,9 +1056,17 @@ func (ac *addrConn) updateAddrs(addrs []resolver.Address) {
 	ac.addrs = addrs
 	ac.updateTelemetryLabelsLocked()
 	if ac.state == connectivity.Shutdown ||
-		ac.state == connectivity.TransientFailure ||
 		ac.state == connectivity.Idle {
 		// We were not connecting, so do nothing but update the addresses.
+		ac.mu.Unlock()
+		return
+	}
+
+	if ac.state == connectivity.TransientFailure {
+		// We were backing off before the next connection attempt. Reset the
+		// backoff so that the new addresses are tried immediately, instead of
+		// waiting out a backoff computed for the old addresses.
+		ac.resetConnectBackoffLocked()
 		ac.mu.Unlock()
 		return
 	}
@@ -1384,8 +1392,11 @@ func (ac *addrConn) resetTransportAndUnlock() {
 	ac.mu.Unlock()
 
 	if err := ac.tryAllAddrs(acCtx, addrs, connectDeadline); err != nil {
+		ac.mu.Lock()
+		backendServiceLabel, localityLabel := ac.backendServiceLabel, ac.localityLabel
+		ac.mu.Unlock()
 		if !errors.Is(err, context.Canceled) {
-			connectionAttemptsFailedMetric.Record(ac.cc.metricsRecorderList, 1, ac.cc.target, ac.backendServiceLabel, ac.localityLabel)
+			connectionAttemptsFailedMetric.Record(ac.cc.metricsRecorderList, 1, ac.cc.target, backendServiceLabel, localityLabel)
 		} else {
 			if logger.V(2) {
 				// This records cancelled connection attempts which can be later
@@ -1687,10 +1698,18 @@ func (ac *addrConn) startHealthCheck(ctx context.Context) {
 
 func (ac *addrConn) resetConnectBackoff() {
 	ac.mu.Lock()
+	ac.resetConnectBackoffLocked()
+	ac.mu.Unlock()
+}
+
+// resetConnectBackoffLocked resets the backoff state and wakes up any backoff
+// timer, causing an immediate reconnect attempt with the initial backoff.
+//
+// ac.mu must be held by the caller.
+func (ac *addrConn) resetConnectBackoffLocked() {
 	close(ac.resetBackoff)
 	ac.backoffIdx = 0
 	ac.resetBackoff = make(chan struct{})
-	ac.mu.Unlock()
 }
 
 // getReadyTransport returns the transport if ac's state is READY or nil if not.

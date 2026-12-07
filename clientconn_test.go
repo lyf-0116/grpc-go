@@ -664,6 +664,59 @@ func (s) TestBackoffCancel(t *testing.T) {
 	}
 }
 
+// TestUpdateAddressesDuringBackoffResetsBackoff tests that when the address
+// list of a SubConn is updated while it is backing off in TRANSIENT_FAILURE,
+// the backoff is reset and the new addresses are dialed immediately, instead
+// of waiting out the backoff computed for the old addresses.
+func (s) TestUpdateAddressesDuringBackoffResetsBackoff(t *testing.T) {
+	dials := make(chan string, 10)
+	dialer := func(addr string, _ time.Duration) (net.Conn, error) {
+		dials <- addr
+		return nil, errors.New("fake dialer, always errors")
+	}
+	rb := manual.NewBuilderWithScheme("whatever")
+	rb.InitialState(resolver.State{Addresses: []resolver.Address{{Addr: "addr1"}}})
+	cc, err := NewClient("whatever:///this-gets-overwritten",
+		WithTransportCredentials(insecure.NewCredentials()),
+		WithResolvers(rb),
+		WithDialer(dialer),
+		withBackoff(backoffForever{}),
+		WithDefaultServiceConfig(fmt.Sprintf(`{"loadBalancingConfig": [{"%s":{}}]}`, stateRecordingBalancerName)))
+	if err != nil {
+		t.Fatalf("grpc.NewClient() failed with error: %v, want: nil", err)
+	}
+	defer cc.Close()
+	go stayConnected(cc)
+
+	// Wait for the first dial attempt, which fails and puts the SubConn in
+	// TRANSIENT_FAILURE with an effectively infinite backoff.
+	select {
+	case addr := <-dials:
+		if addr != "addr1" {
+			t.Fatalf("Dialed address %q, want %q", addr, "addr1")
+		}
+	case <-time.After(defaultTestTimeout):
+		t.Fatal("Timeout when waiting for custom dialer to be invoked during Connect()")
+	}
+
+	// Update the SubConn's addresses while it is backing off.
+	cc.mu.Lock()
+	for ac := range cc.conns {
+		ac.acbw.UpdateAddresses([]resolver.Address{{Addr: "addr2"}})
+	}
+	cc.mu.Unlock()
+
+	// The backoff should be reset and the new address dialed immediately.
+	select {
+	case addr := <-dials:
+		if addr != "addr2" {
+			t.Fatalf("Dialed address %q, want %q", addr, "addr2")
+		}
+	case <-time.After(defaultTestTimeout):
+		t.Fatal("Timeout when waiting for custom dialer to be invoked after address update")
+	}
+}
+
 // TestUpdateAddresses_NoopIfCalledWithSameAddresses tests that UpdateAddresses
 // should be noop if UpdateAddresses is called with the same list of addresses,
 // even when the SubConn is in Connecting and doesn't have a current address.
