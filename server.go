@@ -86,6 +86,7 @@ func init() {
 	internal.BinaryLogger = binaryLogger
 	internal.JoinServerOptions = newJoinServerOption
 	internal.BufferPool = bufferPool
+	internal.AdaptiveFlowControl = adaptiveFlowControl
 	internal.MetricsRecorderForServer = func(srv *Server) estats.MetricsRecorder {
 		return istats.NewMetricsRecorderList(srv.opts.statsHandlers)
 	}
@@ -182,7 +183,31 @@ type serverOptions struct {
 	bufferPool            mem.BufferPool
 	waitForHandlers       bool
 	staticWindowSize      bool
+	adaptiveFlowControl   *adaptiveFlowControlSettings
 	streamWrapper         func(ServerStream) (ServerStream, error)
+}
+
+// adaptiveFlowControlSettings holds the opt-in adaptive flow control
+// parameters for a server. It mirrors the experimental options.
+type adaptiveFlowControlSettings struct {
+	minFlowControlWindowSize   uint32
+	minWindowUpdate            uint32
+	maxBufferedConnectionBytes uint32
+}
+
+// adaptiveFlowControl returns a ServerOption that enables adaptive HTTP/2
+// flow control without changing any default window sizes.
+func adaptiveFlowControl(minWindowSize, minWindowUpdate, maxBufferedBytes uint32) ServerOption {
+	return newFuncServerOption(func(o *serverOptions) {
+		if minWindowSize != 0 && minWindowSize < minAdaptiveFlowControlWindow {
+			minWindowSize = minAdaptiveFlowControlWindow
+		}
+		o.adaptiveFlowControl = &adaptiveFlowControlSettings{
+			minFlowControlWindowSize:   minWindowSize,
+			minWindowUpdate:            minWindowUpdate,
+			maxBufferedConnectionBytes: maxBufferedBytes,
+		}
+	})
 }
 
 func defaultServerOptions() serverOptions {
@@ -1050,6 +1075,12 @@ func (s *Server) newHTTP2Transport(c net.Conn) transport.ServerTransport {
 		HeaderTableSize:       s.opts.headerTableSize,
 		BufferPool:            s.opts.bufferPool,
 		StaticWindowSize:      s.opts.staticWindowSize,
+	}
+	if afc := s.opts.adaptiveFlowControl; afc != nil {
+		config.AdaptiveWindowSize = true
+		config.MinFlowControlWindowSize = afc.minFlowControlWindowSize
+		config.MinWindowUpdate = afc.minWindowUpdate
+		config.MaxBufferedConnectionBytes = afc.maxBufferedConnectionBytes
 	}
 	st, err := transport.NewServerTransport(c, config)
 	if err != nil {

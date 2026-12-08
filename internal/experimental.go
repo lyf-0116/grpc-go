@@ -32,4 +32,12 @@ var (
 	// AcceptCompressors is implemented by the grpc package and returns
 	// a call option that restricts the grpc-accept-encoding header for a call.
 	AcceptCompressors any // func(...string) grpc.CallOption
+
+	// WithAdaptiveFlowControl is implemented by the grpc package and returns
+	// a dial option enabling adaptive flow control on a grpc.ClientConn.
+	WithAdaptiveFlowControl any // func(minWindowSize, minWindowUpdate, maxBufferedBytes uint32) grpc.DialOption
+
+	// AdaptiveFlowControl is implemented by the grpc package and returns a
+	// server option enabling adaptive flow control on a grpc.Server.
+	AdaptiveFlowControl any // func(minWindowSize, minWindowUpdate, maxBufferedBytes uint32) grpc.ServerOption
 )

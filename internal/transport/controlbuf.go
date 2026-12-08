@@ -263,6 +263,15 @@ type outgoingSettings struct {
 	ss []http2.Setting
 }
 
+// adaptiveWindowShrink requests that the dynamic flow control windows be
+// reduced to the given size. It is produced by the BDP idle watchdog, which
+// runs on its own goroutine; routing the request through the control buffer
+// keeps all window mutations on the transport reader goroutine.
+type adaptiveWindowShrink struct {
+	nonTransportResponseFrame
+	size uint32
+}
+
 type incomingGoAway struct {
 	nonTransportResponseFrame
 }

@@ -412,12 +412,51 @@ type Stream struct {
 	trReader transportReader
 	fc       inFlow
 	wq       writeQuota
+	// bufferedAcquired counts DATA payload bytes acquired from the
+	// connection memory limiter but not yet released. Only accessed by the
+	// transport reader goroutine and the stream's own read path.
+	bufferedAcquired atomic.Uint32
 }
 
 // readRequester is used to state application's intentions to read data. This
 // is used to adjust flow control, if needed.
 type readRequester interface {
 	requestRead(int)
+}
+
+// acquireMemory reserves n payload bytes from the connection-level memory
+// limiter for data buffered on this stream. It returns false if the limiter
+// refused the reservation after its timeout.
+func (s *Stream) acquireMemory(l *memoryLimiter, n uint32) bool {
+	if !l.acquire(n) {
+		return false
+	}
+	s.bufferedAcquired.Add(n)
+	return true
+}
+
+// releaseMemory returns n buffered payload bytes to the connection-level
+// memory limiter.
+func (s *Stream) releaseMemory(l *memoryLimiter, n uint32) {
+	if n == 0 {
+		return
+	}
+	cur := uint32(s.bufferedAcquired.Load())
+	if n > cur {
+		n = cur
+	}
+	s.bufferedAcquired.Add(^uint32(n - 1))
+	l.release(n)
+}
+
+// releaseAllMemory returns every byte still reserved for the stream. It is
+// used when the stream closes while data remains unread.
+func (s *Stream) releaseAllMemory(l *memoryLimiter) {
+	n := uint32(s.bufferedAcquired.Swap(0))
+	if n == 0 {
+		return
+	}
+	l.release(n)
 }
 
 func (s *Stream) swapState(st streamState) streamState {
@@ -619,6 +658,28 @@ type ServerConfig struct {
 	HeaderTableSize       *uint32
 	BufferPool            mem.BufferPool
 	StaticWindowSize      bool
+	// AdaptiveWindowSize enables dynamic flow control windows that can both
+	// grow with the BDP estimator and shrink back towards
+	// MinFlowControlWindowSize after the traffic subsides. It has no effect
+	// when StaticWindowSize is true. When false, the dynamic window keeps its
+	// historical grow-only behavior.
+	AdaptiveWindowSize bool
+	// MinFlowControlWindowSize is the floor (in bytes) to which dynamic
+	// flow control windows are reduced on an idle connection. A value of 0
+	// means window reduction is disabled.
+	MinFlowControlWindowSize uint32
+	// MinWindowUpdate, when non-zero, caps the amount of consumed data that
+	// is held back before a stream-level window update is sent. The actual
+	// threshold is min(window limit/4, MinWindowUpdate), which keeps
+	// low-rate streams responsive when they share a connection with a bulk
+	// transfer using a large window.
+	MinWindowUpdate uint32
+	// MaxBufferedConnectionBytes, when non-zero, caps the payload bytes
+	// buffered for streams whose application is not reading. When the cap is
+	// reached, the transport stops reading from the connection until the
+	// application drains some data, applying backpressure instead of growing
+	// process memory without bounds.
+	MaxBufferedConnectionBytes uint32
 }
 
 // ConnectOptions covers all relevant options for communicating with the server.
@@ -659,6 +720,28 @@ type ConnectOptions struct {
 	BufferPool mem.BufferPool
 	// StaticWindowSize controls whether dynamic window sizing is enabled.
 	StaticWindowSize bool
+	// AdaptiveWindowSize enables dynamic flow control windows that can both
+	// grow with the BDP estimator and shrink back towards
+	// MinFlowControlWindowSize after the traffic subsides. It has no effect
+	// when StaticWindowSize is true. When false, the dynamic window keeps its
+	// historical grow-only behavior.
+	AdaptiveWindowSize bool
+	// MinFlowControlWindowSize is the floor (in bytes) to which dynamic
+	// flow control windows are reduced on an idle connection. A value of 0
+	// means window reduction is disabled.
+	MinFlowControlWindowSize uint32
+	// MinWindowUpdate, when non-zero, caps the amount of consumed data that
+	// is held back before a stream-level window update is sent. The actual
+	// threshold is min(window limit/4, MinWindowUpdate), which keeps
+	// low-rate streams responsive when they share a connection with a bulk
+	// transfer using a large window.
+	MinWindowUpdate uint32
+	// MaxBufferedConnectionBytes, when non-zero, caps the payload bytes
+	// buffered for streams whose application is not reading. When the cap is
+	// reached, the transport stops reading from the connection until the
+	// application drains some data, applying backpressure instead of growing
+	// process memory without bounds.
+	MaxBufferedConnectionBytes uint32
 }
 
 // WriteOptions provides additional hints and information for message

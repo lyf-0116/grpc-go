@@ -72,6 +72,11 @@ var (
 // (equal to the number of http2Servers created). Must be accessed atomically.
 var serverConnectionCounter uint64
 
+// serverMemoryLimitTimeout is the maximum amount of time a server transport
+// reader may stay blocked on the connection-level memory limiter before the
+// connection is closed. It is a package variable so tests can override it.
+var serverMemoryLimitTimeout = 30 * time.Second
+
 // http2Server implements the ServerTransport interface with HTTP2.
 type http2Server struct {
 	lastRead        int64 // Keep this field 64-bit aligned. Accessed atomically.
@@ -105,6 +110,15 @@ type http2Server struct {
 	initialWindowSize     int32
 	bdpEst                *bdpEstimator
 	maxSendHeaderListSize *uint32
+	// minWindowSize is the floor for dynamic window reduction. Zero means
+	// the dynamic window never shrinks.
+	minWindowSize uint32
+	// minWindowUpdate caps the stream-level window update batching
+	// threshold. Zero keeps the historical limit/4 threshold.
+	minWindowUpdate uint32
+	// memLimiter bounds payload bytes buffered for slow streams. Nil means
+	// no additional limit is enforced.
+	memLimiter *memoryLimiter
 
 	mu sync.Mutex // guard the following
 
@@ -299,11 +313,22 @@ func NewServerTransport(conn net.Conn, config *ServerConfig) (_ ServerTransport,
 	t.logger = prefixLoggerForServerTransport(t)
 
 	if !config.StaticWindowSize {
+		if config.AdaptiveWindowSize {
+			t.minWindowSize = config.MinFlowControlWindowSize
+			t.minWindowUpdate = config.MinWindowUpdate
+			t.fc.minWindowSize = t.minWindowSize
+		}
 		t.bdpEst = &bdpEstimator{
 			bdp:               initialWindowSize,
 			updateFlowControl: t.updateFlowControl,
+			minWindowSize:     t.minWindowSize,
+			enqueueShrink: func(n uint32) {
+				t.controlBuf.put(&adaptiveWindowShrink{size: n})
+			},
 		}
+		t.bdpEst.startIdleWatchdog()
 	}
+	t.memLimiter = newMemoryLimiter(config.MaxBufferedConnectionBytes, serverMemoryLimitTimeout)
 
 	t.connectionID = atomic.AddUint64(&serverConnectionCounter, 1)
 	t.framer.writer.Flush()
@@ -401,7 +426,10 @@ func (t *http2Server) operateHeaders(ctx context.Context, frame *http2.MetaHeade
 	s := &ServerStream{
 		Stream: Stream{
 			id: streamID,
-			fc: inFlow{limit: uint32(t.initialWindowSize)},
+			fc: inFlow{
+				limit:           uint32(t.initialWindowSize),
+				minWindowUpdate: t.minWindowUpdate,
+			},
 		},
 		st:               t,
 		headerWireLength: int(frame.Header().Length),
@@ -699,6 +727,8 @@ func (t *http2Server) HandleStreams(ctx context.Context, handle func(*ServerStre
 			t.handleWindowUpdate(frame)
 		case *http2.GoAwayFrame:
 			// TODO: Handle GoAway from the client appropriately.
+		case *adaptiveWindowShrink:
+			t.updateFlowControl(frame.size)
 		default:
 			if t.logger.V(logLevel) {
 				t.logger.Infof("Received unsupported frame type %T", frame)
@@ -736,6 +766,7 @@ func (t *http2Server) adjustWindow(s *ServerStream, n uint32) {
 // Window updates will deliver to the controller for sending when
 // the cumulative quota exceeds the corresponding threshold.
 func (t *http2Server) updateWindow(s *ServerStream, n uint32) {
+	s.releaseMemory(t.memLimiter, n)
 	if w := s.fc.onRead(n); w > 0 {
 		t.controlBuf.put(&outgoingWindowUpdate{streamID: s.id,
 			increment: w,
@@ -749,13 +780,13 @@ func (t *http2Server) updateWindow(s *ServerStream, n uint32) {
 func (t *http2Server) updateFlowControl(n uint32) {
 	t.mu.Lock()
 	for _, s := range t.activeStreams {
-		s.fc.newLimit(n)
+		s.fc.updateLimit(n)
 	}
 	t.initialWindowSize = int32(n)
 	t.mu.Unlock()
 	t.controlBuf.put(&outgoingWindowUpdate{
 		streamID:  0,
-		increment: t.fc.newLimit(n),
+		increment: t.fc.updateLimit(n),
 	})
 	t.controlBuf.put(&outgoingSettings{
 		ss: []http2.Setting{
@@ -809,12 +840,20 @@ func (t *http2Server) handleData(f *parsedDataFrame) {
 		return
 	}
 	if size > 0 {
+		if !s.acquireMemory(t.memLimiter, size) {
+			err := connectionErrorf(false, nil, "transport: closing connection since the application is not reading and the buffered data limit was reached")
+			t.closeStream(s, true, http2.ErrCodeNo, false)
+			t.Close(err)
+			return
+		}
 		if err := s.fc.onData(size); err != nil {
+			s.releaseAllMemory(t.memLimiter)
 			t.closeStream(s, true, http2.ErrCodeFlowControl, false)
 			return
 		}
 		dataLen := f.data.Len()
 		if f.Header().Flags.Has(http2.FlagDataPadded) {
+			s.releaseMemory(t.memLimiter, size-uint32(dataLen))
 			if w := s.fc.onRead(size - uint32(dataLen)); w > 0 {
 				t.controlBuf.put(&outgoingWindowUpdate{
 					streamID:  s.id,
@@ -1303,6 +1342,9 @@ func (t *http2Server) Close(err error) {
 		t.mu.Unlock()
 		return
 	}
+	if t.bdpEst != nil {
+		t.bdpEst.stopIdleWatchdog()
+	}
 	if t.logger.V(logLevel) {
 		t.logger.Infof("Closing: %v", err)
 	}
@@ -1379,6 +1421,10 @@ func (t *http2Server) closeStream(s *ServerStream, rst bool, rstCode http2.ErrCo
 	// goroutines (e.g., bi-directional streaming), cancel needs to be
 	// called to interrupt the potential blocking on other goroutines.
 	s.cancel()
+
+	// Release any payload still buffered for an application that stopped
+	// reading, so the connection-level memory limiter unblocks.
+	s.releaseAllMemory(t.memLimiter)
 
 	t.deleteStream(s, eosReceived)
 

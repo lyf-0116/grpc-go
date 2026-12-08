@@ -40,7 +40,26 @@ const (
 	// we should multiply our current sample with 4/3, however to round things out
 	// we use 2 as the multiplication factor.
 	gamma = 2
+	// shrinkFactor is applied to the BDP estimate when a measurement cycle
+	// shows that the connection is no longer saturated. It only takes effect
+	// when the estimator is configured with a non-nil minWindowSize.
+	shrinkFactor = 0.5
 )
+
+// shrinkConsecutiveSamples is the number of consecutive measurement cycles
+// that must show an idle/unsaturated connection before the window is
+// reduced. A value of one halves the window on every idle measurement
+// cycle, while a busy cycle still resets the counter to avoid flapping when
+// a bulk transfer briefly pauses. It is a package variable so tests can tune
+// it.
+var shrinkConsecutiveSamples uint32 = 1
+
+// shrinkCheckInterval is how often the idle watchdog evaluates whether the
+// window can be reduced when no DATA frames (and therefore no BDP pings) are
+// arriving. At the default interval a fully idle connection returns its
+// window to the configured floor within 30 seconds, even from the 16MB
+// maximum. It is a package variable so tests can shorten it.
+var shrinkCheckInterval = 15 * time.Second
 
 // Adding arbitrary data to ping so that its ack can be identified.
 // Easter-egg: what does the ping message say?
@@ -60,10 +79,94 @@ type bdpEstimator struct {
 	isSent bool
 	// Callback to update the window sizes.
 	updateFlowControl func(n uint32)
+	// enqueueShrink routes a watchdog-driven window reduction onto the
+	// transport reader goroutine. It may be nil when window reduction is
+	// disabled; the watchdog is not started in that case.
+	enqueueShrink func(n uint32)
 	// sampleCount is the number of samples taken so far.
 	sampleCount uint64
 	// round trip time (seconds)
 	rtt float64
+	// minWindowSize is the floor to which the flow control windows may be
+	// reduced when the connection is no longer saturated. A value of 0
+	// disables window reduction and preserves the historical grow-only
+	// behavior.
+	minWindowSize uint32
+	// lowSamples counts consecutive measurement cycles whose sample did not
+	// justify keeping the current window size.
+	lowSamples uint32
+	// stopCh, when non-nil, terminates the idle watchdog goroutine.
+	stopCh chan struct{}
+	// watchdogDone is closed once the idle watchdog goroutine has exited,
+	// so a restart waits for the previous one to fully stop first.
+	watchdogDone chan struct{}
+	// stopOnce guards closing stopCh.
+	stopOnce sync.Once
+	// shrinkInterval is the idle watchdog evaluation period for this
+	// estimator. Captured at construction so tests can tune the package
+	// default without racing live estimators.
+	shrinkInterval time.Duration
+}
+
+// startIdleWatchdog launches a background goroutine that periodically forces
+// a shrink evaluation while the estimator is enabled for window reduction.
+// It is needed because BDP pings are only triggered by incoming DATA frames,
+// so a fully idle connection would otherwise never release its peak window.
+func (b *bdpEstimator) startIdleWatchdog() {
+	if b.minWindowSize == 0 {
+		return
+	}
+	b.shrinkInterval = shrinkCheckInterval
+	b.stopCh = make(chan struct{})
+	b.watchdogDone = make(chan struct{})
+	b.stopOnce = sync.Once{}
+	go func() {
+		defer close(b.watchdogDone)
+		ticker := time.NewTicker(b.shrinkInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				b.evaluateShrink()
+			case <-b.stopCh:
+				return
+			}
+		}
+	}()
+}
+
+// startIdleWatchdogWithInterval is a test-only variant that allows choosing
+// the watchdog period without mutating the package-global default, which
+// other estimators may be reading concurrently.
+func (b *bdpEstimator) startIdleWatchdogWithInterval(d time.Duration) {
+	b.shrinkInterval = d
+	b.stopCh = make(chan struct{})
+	b.watchdogDone = make(chan struct{})
+	b.stopOnce = sync.Once{}
+	go func() {
+		defer close(b.watchdogDone)
+		ticker := time.NewTicker(d)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				b.evaluateShrink()
+			case <-b.stopCh:
+				return
+			}
+		}
+	}()
+}
+
+// stopIdleWatchdog terminates the idle watchdog if it was started.
+func (b *bdpEstimator) stopIdleWatchdog() {
+	if b.stopCh == nil {
+		return
+	}
+	b.stopOnce.Do(func() { close(b.stopCh) })
+	if b.watchdogDone != nil {
+		<-b.watchdogDone
+	}
 }
 
 // timesnap registers the time bdp ping was sent out so that
@@ -133,10 +236,74 @@ func (b *bdpEstimator) calculate(d [8]byte) {
 		if b.bdp > bdpLimit {
 			b.bdp = bdpLimit
 		}
+		b.lowSamples = 0
+		bdp := b.bdp
+		b.mu.Unlock()
+		b.updateFlowControl(bdp)
+		return
+	}
+	if newBDP, ok := b.maybeShrinkLocked(); ok {
+		b.bdp = newBDP
 		bdp := b.bdp
 		b.mu.Unlock()
 		b.updateFlowControl(bdp)
 		return
 	}
 	b.mu.Unlock()
+}
+
+// maybeShrinkLocked decides whether the flow control window can be reduced
+// after a measurement cycle that did not justify a growth. Window reduction
+// is only enabled when minWindowSize is set, and the window is only reduced
+// once several consecutive cycles indicate that the connection is no longer
+// saturated. Callers must hold b.mu.
+func (b *bdpEstimator) maybeShrinkLocked() (uint32, bool) {
+	if b.minWindowSize == 0 || b.bdp <= b.minWindowSize {
+		return 0, false
+	}
+	// A cycle carrying at least beta of the current estimate still exercises
+	// a meaningful part of the window; keep waiting instead of shrinking.
+	if float64(b.sample) >= beta*float64(b.bdp) {
+		b.lowSamples = 0
+		return 0, false
+	}
+	b.lowSamples++
+	if b.lowSamples < shrinkConsecutiveSamples {
+		return 0, false
+	}
+	b.lowSamples = 0
+	newBDP := uint32(float64(b.bdp) * shrinkFactor)
+	// Snap to the floor when halving lands within one byte of it, since
+	// repeated halving cannot reach every integer (e.g. 65536 -> 32768).
+	if newBDP <= b.minWindowSize+1 {
+		newBDP = b.minWindowSize
+	}
+	if newBDP >= b.bdp {
+		return 0, false
+	}
+	return newBDP, true
+}
+
+// evaluateShrink is invoked periodically by the idle watchdog. When no
+// measurement cycle is in flight (no outstanding BDP ping) and the window is
+// above the configured floor, it returns the window straight to the floor.
+// An in-flight cycle is left alone so that active traffic is measured
+// instead of being penalized. At the production 15s interval a fully idle
+// connection recovers within 30 seconds even from the 16MB maximum window.
+func (b *bdpEstimator) evaluateShrink() {
+	b.mu.Lock()
+	if b.minWindowSize == 0 || b.bdp <= b.minWindowSize || b.isSent {
+		b.mu.Unlock()
+		return
+	}
+	// A watchdog tick with no in-flight measurement means no DATA frames are
+	// flowing at all. There is no ambiguity about saturation, so return the
+	// whole window to the configured floor immediately rather than waiting
+	// through several halving steps. This keeps the peak-to-floor recovery
+	// within the required 30 seconds even at the 16MB maximum window.
+	b.bdp = b.minWindowSize
+	b.lowSamples = 0
+	bdp := b.bdp
+	b.mu.Unlock()
+	b.enqueueShrink(bdp)
 }

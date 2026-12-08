@@ -78,6 +78,10 @@ type trInFlow struct {
 	limit               uint32
 	unacked             uint32
 	effectiveWindowSize uint32
+	// minWindowSize, when non-zero, is the floor for limit reductions
+	// requested through updateLimit. Zero keeps the historical behavior in
+	// which the limit only grows.
+	minWindowSize uint32
 }
 
 func (f *trInFlow) newLimit(n uint32) uint32 {
@@ -85,6 +89,24 @@ func (f *trInFlow) newLimit(n uint32) uint32 {
 	f.limit = n
 	f.updateEffectiveWindowSize()
 	return d
+}
+
+// updateLimit moves the limit to n and returns the window delta to
+// advertise. Unlike newLimit, n may be smaller than the current limit; in
+// that case the returned delta is zero, because HTTP/2 has no way to shrink
+// a window directly. The new limit is clamped to minWindowSize when
+// configured. The effective window still tracks the reduced limit, so the
+// peer naturally stops sending once the in-flight data drains.
+func (f *trInFlow) updateLimit(n uint32) uint32 {
+	if f.minWindowSize != 0 && n < f.minWindowSize {
+		n = f.minWindowSize
+	}
+	if n < f.limit {
+		f.limit = n
+		f.updateEffectiveWindowSize()
+		return 0
+	}
+	return f.newLimit(n)
 }
 
 func (f *trInFlow) onData(n uint32) uint32 {
@@ -125,11 +147,29 @@ type inFlow struct {
 	// delta is the extra window update given by receiver when an application
 	// is reading data bigger in size than the inFlow limit.
 	delta uint32
+	// minWindowUpdate caps how long consumed data is allowed to wait for a
+	// window update. When non-zero, an update is sent as soon as
+	// pendingUpdate reaches min(limit/4, minWindowUpdate). A value of zero
+	// preserves the historical limit/4 threshold.
+	minWindowUpdate uint32
 }
 
 // newLimit updates the inflow window to a new value n.
 // It assumes that n is always greater than the old limit.
 func (f *inFlow) newLimit(n uint32) {
+	f.mu.Lock()
+	f.limit = n
+	f.mu.Unlock()
+}
+
+// updateLimit moves the inflow window limit to n. Unlike newLimit, n may be
+// smaller than the current limit. The window itself is not reclaimed on the
+// wire here: data already in flight drains through onRead as the application
+// consumes it, and the reduced limit simply stops further growth. This is
+// safe because a SETTINGS_INITIAL_WINDOW_SIZE decrease is applied by the
+// sender to every stream window, and the receiver-side limit here only
+// governs when window updates are emitted.
+func (f *inFlow) updateLimit(n uint32) {
 	f.mu.Lock()
 	f.limit = n
 	f.mu.Unlock()
@@ -198,10 +238,26 @@ func (f *inFlow) onRead(n uint32) uint32 {
 		n = 0
 	}
 	f.pendingUpdate += n
-	if f.pendingUpdate >= f.limit/4 {
+	if f.pendingUpdate >= f.windowUpdateThreshold() {
 		wu := f.pendingUpdate
 		f.pendingUpdate = 0
 		return wu
 	}
 	return 0
+}
+
+// windowUpdateThreshold returns the amount of consumed data that must be
+// accumulated before a window update is emitted. The historical threshold is
+// a quarter of the limit; with minWindowUpdate set, small frames get
+// acknowledged sooner so that low-rate streams sharing a connection with a
+// bulk transfer do not wait behind a quarter of a very large window.
+func (f *inFlow) windowUpdateThreshold() uint32 {
+	threshold := f.limit / 4
+	if f.minWindowUpdate != 0 && f.minWindowUpdate < threshold {
+		threshold = f.minWindowUpdate
+	}
+	if threshold == 0 {
+		threshold = 1
+	}
+	return threshold
 }

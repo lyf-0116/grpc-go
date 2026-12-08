@@ -41,6 +41,9 @@ import (
 const (
 	// https://github.com/grpc/proposal/blob/master/A6-client-retries.md#limits-on-retries-and-hedges
 	defaultMaxCallAttempts = 5
+	// minAdaptiveFlowControlWindow is the HTTP/2 default window size and the
+	// smallest floor accepted for adaptive flow control window shrinking.
+	minAdaptiveFlowControlWindow = 65535
 )
 
 func init() {
@@ -62,6 +65,23 @@ func init() {
 	internal.JoinDialOptions = newJoinDialOption
 	internal.DisableGlobalDialOptions = newDisableGlobalDialOptions
 	internal.WithBufferPool = withBufferPool
+	internal.WithAdaptiveFlowControl = withAdaptiveFlowControl
+}
+
+// withAdaptiveFlowControl returns a DialOption that enables adaptive HTTP/2
+// flow control (window shrinking, prompt window updates for small streams,
+// and a per-connection buffered-data cap) without changing any default
+// window sizes.
+func withAdaptiveFlowControl(minWindowSize, minWindowUpdate, maxBufferedBytes uint32) DialOption {
+	return newFuncDialOption(func(o *dialOptions) {
+		o.copts.AdaptiveWindowSize = true
+		if minWindowSize != 0 && minWindowSize < minAdaptiveFlowControlWindow {
+			minWindowSize = minAdaptiveFlowControlWindow
+		}
+		o.copts.MinFlowControlWindowSize = minWindowSize
+		o.copts.MinWindowUpdate = minWindowUpdate
+		o.copts.MaxBufferedConnectionBytes = maxBufferedBytes
+	})
 }
 
 // dialOptions configure a Dial call. dialOptions are set by the DialOption
